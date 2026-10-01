@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Window
 import Quickshell
 import Quickshell.Wayland
@@ -30,6 +31,7 @@ PanelWindow {
     property string page: "reading"
     readonly property string bodyFont: "Noto Sans"
     readonly property string displayFont: "Noto Serif"
+    readonly property real cardCornerRadius: 18
     readonly property real artPixelRatio: Math.max(1, Screen.devicePixelRatio) * 1.5
     readonly property real drawTurn: reading ? Math.max(0, Math.min(1, (arrival - 0.12) / 0.76)) : 0
     readonly property bool artworkReady: cardFace.status === Image.Ready
@@ -116,12 +118,13 @@ PanelWindow {
                 y: 15
                 width: parent.width
                 height: parent.height
-                radius: 9
+                radius: root.cardCornerRadius + 2
                 color: "#000000"
                 opacity: 0.33
             }
 
             Item {
+                id: cardArtSide
                 anchors.fill: parent
                 visible: root.flipProgress <= 0.5
                 transform: Scale {
@@ -129,26 +132,55 @@ PanelWindow {
                     origin.y: cardMount.height / 2
                     xScale: Math.max(0.01, Math.abs(1 - 2 * root.drawTurn))
                 }
+
                 Image {
                     id: cardBack
                     anchors.fill: parent
                     source: root.backImage
                     sourceSize: Qt.size(Math.ceil(cardMount.width * root.artPixelRatio), Math.ceil(cardMount.height * root.artPixelRatio))
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
                     asynchronous: true
-                    visible: !root.reading || root.drawTurn < 0.5
+                    visible: false
                 }
                 Image {
                     id: cardFace
                     anchors.fill: parent
                     source: root.cardImage
                     sourceSize: Qt.size(Math.ceil(cardMount.width * root.artPixelRatio), Math.ceil(cardMount.height * root.artPixelRatio))
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
                     asynchronous: true
-                    visible: root.reading && root.drawTurn >= 0.5
-                    rotation: root.reading && root.reading.reversed ? 180 : 0
+                    visible: false
+                }
+                Item {
+                    id: artMask
+                    anchors.fill: parent
+                    visible: false
+                    layer.enabled: true
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: root.cardCornerRadius
+                        color: "white"
+                    }
+                }
+                Image {
+                    id: displayedCardArt
+                    anchors.fill: parent
+                    source: (!root.reading || root.drawTurn < 0.5) ? root.backImage : root.cardImage
+                    sourceSize: Qt.size(Math.ceil(width * root.artPixelRatio), Math.ceil(height * root.artPixelRatio))
+                    asynchronous: true
+                    fillMode: Image.Stretch
+                    layer.enabled: true
+                    layer.smooth: true
+                    layer.effect: MultiEffect {
+                        maskEnabled: true
+                        maskSource: artMask
+                        maskThresholdMin: 0.3
+                        maskSpreadAtMin: 0.3
+                    }
+                    transform: Rotation {
+                        origin.x: displayedCardArt.width / 2
+                        origin.y: displayedCardArt.height / 2
+                        angle: root.reading && root.drawTurn >= 0.5 && root.reading.reversed ? 180 : 0
+                    }
                 }
                 Rectangle {
                     visible: root.reading && root.reading.archiveStatus !== "verified-original" && root.drawTurn >= 0.5
@@ -173,7 +205,7 @@ PanelWindow {
                 visible: root.flipProgress > 0.5
                 Rectangle {
                     anchors.fill: parent
-                    radius: 7
+                    radius: root.cardCornerRadius
                     color: Color.background
                     border.color: Color.accent
                     border.width: 2
