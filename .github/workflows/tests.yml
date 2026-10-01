@@ -13,5 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: sudo apt-get update
+      - run: sudo apt-get install -y --no-install-recommends librsvg2-bin
       - run: python3 -B -m unittest discover -s tests
       - run: python3 -B -m unittest deck.test_deck deck.test_theme_deck deck.test_living_art
