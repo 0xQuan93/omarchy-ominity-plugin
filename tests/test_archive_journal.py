@@ -255,6 +255,79 @@ class ArchiveTest(unittest.TestCase):
             archive.export_archive(self.root, self.zip)
         self.assertFalse(self.zip.exists())
 
+    def test_incremental_export_verify_import_chain(self):
+        full = archive.export_archive(self.root, self.zip)
+        self.assertEqual(full["mode"], "full")
+        journal.save_journal(self.root, self.DAY, "Updated morning note", "Evening return")
+        later = self.base / "day-2.zip"
+        incremental = archive.export_archive(self.root, later, base_chain=[self.zip])
+        self.assertEqual(incremental["mode"], "incremental")
+        self.assertEqual(incremental["members"], 1)
+        self.assertEqual(incremental["removedPaths"], 0)
+        with zipfile.ZipFile(later) as file:
+            self.assertEqual(len(file.namelist()), 2)
+            self.assertIn(f"journal/2026/{self.DAY}.json", file.namelist())
+        with self.assertRaisesRegex(ValueError, "parent chain"):
+            archive.verify_archive(later)
+        verified = archive.verify_archive(later, base_chain=[self.zip])
+        self.assertEqual(verified["archiveId"], incremental["archiveId"])
+        self.assertEqual(verified["mode"], "incremental")
+        self.assertEqual(verified["days"], 1)
+
+        imported = archive.import_archive(later, self.dest, base_chain=[self.zip])
+        self.assertEqual(imported["imported"], 5)
+        self.assertEqual(journal.load_journal(self.dest, self.DAY)["firstImpression"],
+                         "Updated morning note")
+        self.assertTrue(artwork_status(self.dest, load_daily(self.dest, self.DAY))["original"])
+
+    def test_incremental_rejects_broken_parent_and_immutable_conflict(self):
+        archive.export_archive(self.root, self.zip)
+        other = self.base / "other-full.zip"
+        archive.export_archive(self.root, other)
+        journal.save_journal(self.root, self.DAY, "changed", "")
+        later = self.base / "day-2.zip"
+        archive.export_archive(self.root, later, base_chain=[self.zip])
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            archive.verify_archive(later, base_chain=[other])
+
+        with zipfile.ZipFile(later) as source:
+            manifest = json.loads(source.read("manifest.json"))
+        history_path = f"history/2026/{self.DAY}.json"
+        history = json.loads((self.root / history_path).read_text())
+        history["record"]["payload"]["reversed"] = True
+        forged_history = canonical_json(envelope("daily-om", history["record"]["payload"]))
+        payload = manifest["record"]["payload"]
+        payload["members"] = [{
+            "path": history_path,
+            "mediaType": "application/json",
+            "bytes": len(forged_history),
+            "sha256": hashlib.sha256(forged_history).hexdigest(),
+        }]
+        payload["removedPaths"] = []
+        forged = {
+            "manifest.json": canonical_json(envelope("archive-manifest", payload)),
+            history_path: forged_history,
+        }
+        with zipfile.ZipFile(later, "w") as destination:
+            for name, blob in sorted(forged.items()):
+                destination.writestr(name, blob)
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            archive.verify_archive(later, base_chain=[self.zip])
+
+    def test_incremental_can_replace_journal_and_omit_unchanged_art(self):
+        archive.export_archive(self.root, self.zip)
+        journal.save_journal(self.root, self.DAY, "", "")
+        empty = self.base / "cleared-journal.zip"
+        result = archive.export_archive(self.root, empty, base_chain=[self.zip])
+        self.assertEqual(result["members"], 1)
+        imported = archive.import_archive(self.zip, self.dest)
+        self.assertEqual(journal.load_journal(self.dest, self.DAY)["firstImpression"],
+                         "A real reflection")
+        follow = archive.import_archive(empty, self.dest, base_chain=[self.zip],
+                                        journal_policy="replace")
+        self.assertEqual(follow["mode"], "incremental")
+        self.assertEqual(journal.load_journal(self.dest, self.DAY)["firstImpression"], "")
+
     def _write_forged_archive(self, path, contents, original=None,
                               compression=zipfile.ZIP_STORED):
         if original is None:

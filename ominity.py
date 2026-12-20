@@ -389,13 +389,15 @@ def run(action: str, colors: dict[str, str] | None = None) -> dict:
     raise ValueError(f"Unknown Ominity action: {action}")
 
 
-def run_archive_or_journal(action: str, day: str | None, path: str | None) -> dict:
+def run_archive_or_journal(action: str, day: str | None, path: str | None,
+                           base_chain: list[str] | None = None) -> dict:
     if action not in {"day", "journal-get", "journal-save", "archive-export", "archive-verify", "archive-import"}:
         raise ValueError(f"Unknown Ominity action: {action}")
+    bases = [Path(item).expanduser() for item in (base_chain or [])]
     if action == "archive-verify":
         if not path:
             raise ValueError("Archive path is required")
-        return {"ok": True, **verify_archive(Path(path).expanduser())}
+        return {"ok": True, **verify_archive(Path(path).expanduser(), base_chain=bases or None)}
     with state_lock("state.lock"):
         recover(STATE_ROOT)
         recover_era_updates(STATE_ROOT)
@@ -428,13 +430,13 @@ def run_archive_or_journal(action: str, day: str | None, path: str | None) -> di
             raise ValueError("Archive path is required")
         archive_path = Path(path).expanduser()
         if action == "archive-export":
-            result = export_archive(STATE_ROOT, archive_path)
-            verified = verify_archive(archive_path)
+            result = export_archive(STATE_ROOT, archive_path, base_chain=bases or None)
+            verified = verify_archive(archive_path, base_chain=bases or None)
             if verified["archiveId"] != result["archiveId"]:
                 raise ValueError("Exported Ominity archive did not verify")
             return {"ok": True, **result}
         before = len(list_daily(STATE_ROOT))
-        result = import_archive(archive_path, STATE_ROOT)
+        result = import_archive(archive_path, STATE_ROOT, base_chain=bases or None)
         return {"ok": True, **result,
                 "importedDays": len(list_daily(STATE_ROOT)) - before}
 
@@ -444,13 +446,17 @@ if __name__ == "__main__":
     parser.add_argument("action", nargs="?", default="state")
     parser.add_argument("--day")
     parser.add_argument("--path")
+    parser.add_argument(
+        "--base", action="append", default=[],
+        help="Parent archive in a full→…→parent chain for incremental export, verify, or import",
+    )
     for role in ("background", "foreground", "accent", "muted"):
         parser.add_argument("--" + role)
     args = parser.parse_args()
     colors = {role: getattr(args, role) for role in ("background", "foreground", "accent", "muted")
               if getattr(args, role) is not None}
     try:
-        result = (run_archive_or_journal(args.action, args.day, args.path)
+        result = (run_archive_or_journal(args.action, args.day, args.path, args.base)
                   if args.action in {"day", "journal-get", "journal-save", "archive-export", "archive-verify", "archive-import"}
                   else run(args.action, colors or None))
         print(json.dumps(result, ensure_ascii=False))

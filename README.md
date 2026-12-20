@@ -39,9 +39,11 @@ Ominity creates a random installation seed in `~/.local/state/ominity/identity.j
 
 ### Portable archive
 
-In **Constellation → Archive**, choose **Export** to make a verified, self-contained ZIP in your Documents folder, or **Import** and enter the path to an existing ZIP. Import verifies the manifest, member hashes, paths, records, artwork, and Machine Era references before publishing anything. Conflicting Daily Oms or artwork stop the import; conflicting local journal text stays local. The ordinary archive omits the private installation seed, so another computer begins its own Machine Era. Full archives are supported; incremental archive chains are not yet implemented.
+In **Constellation → Archive**, choose **Export** to make a verified, self-contained ZIP in your Documents folder, or **Import** and enter the path to an existing ZIP. Import verifies the manifest, member hashes, paths, records, artwork, and Machine Era references before publishing anything. Conflicting Daily Oms or artwork stop the import; conflicting local journal text stays local. The ordinary archive omits the private installation seed, so another computer begins its own Machine Era.
 
 The same operations are available through `python3 ominity.py archive-export --path /path/to/Ominity.zip`, `archive-verify`, and `archive-import`. Journal text is sent to the local process on standard input, not as a command argument.
+
+Full archives remain the default checkpoint. After a verified full export, later changes can ship as an incremental ZIP bound to that parent: pass `--base` once for the full archive, or repeat `--base` in full→…→parent order for a longer chain (`archive-export --path day-2.zip --base day-0-full.zip`, then verify or import with the same `--base` list before the tip). Restore always verifies the complete chain before publishing; missing, reordered, or mismatched parents are rejected. Immutable Daily Oms and artwork cannot be replaced or removed by an incremental; journal text and Machine Era records may change.
 
 ## Optional local summary
 

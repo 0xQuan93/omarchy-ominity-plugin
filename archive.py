@@ -1,7 +1,9 @@
-"""Portable, verify-first, self-contained Ominity archives.
+"""Portable, verify-first Ominity archives.
 
 The ZIP format contains ``manifest.json`` and only the paths enumerated by its
-versioned integrity-checked manifest. An ordinary export never includes the
+versioned integrity-checked manifest. Full archives are self-contained;
+incremental archives cryptographically bind a parent archive and carry only
+new, replaced, or removed members. An ordinary export never includes the
 installation identity or mutable active Machine Era state.
 """
 
@@ -170,13 +172,18 @@ def _reference_map(records: dict[str, dict], members: dict[str, dict],
     return counts
 
 
-def _manifest(members: list[dict]) -> dict:
+def _mutable_path(path: str) -> bool:
+    return _kind(path)[0] in {"journal", "machine-era"}
+
+
+def _manifest(members: list[dict], *, mode: str = "full", base: dict | None = None,
+              removed_paths: list[str] | None = None) -> dict:
     return envelope("archive-manifest", {
         "archiveId": str(uuid.uuid7()) if hasattr(uuid, "uuid7") else _uuid7(),
         "createdAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "mode": "full",
-        "base": None,
-        "removedPaths": [],
+        "mode": mode,
+        "base": base,
+        "removedPaths": list(removed_paths or []),
         "members": members,
     })
 
@@ -187,19 +194,45 @@ def _uuid7() -> str:
     return _era_id()
 
 
-def _validate_manifest(document: dict) -> tuple[dict, dict[str, dict]]:
+def _validate_removed_paths(removed: object, member_paths: set[str]) -> list[str]:
+    if not isinstance(removed, list):
+        raise ValueError("Archive removedPaths must be a list")
+    paths = []
+    for path in removed:
+        _kind(path)
+        paths.append(path)
+    if paths != sorted(set(paths)):
+        raise ValueError("Archive removedPaths must be unique and sorted")
+    if member_paths.intersection(paths):
+        raise ValueError("Archive path cannot be both removed and added")
+    return paths
+
+
+def _validate_manifest(document: dict) -> tuple[dict, dict[str, dict], str]:
     payload = verify_envelope(document, "archive-manifest")
+    digest = document["integrity"]["digest"]
     if (set(payload) != {"archiveId", "createdAt", "mode", "base", "removedPaths", "members"}
             or not _valid_era_id(payload["archiveId"])
             or not isinstance(payload["createdAt"], str)
-            or not payload["createdAt"].endswith("Z")):
+            or not payload["createdAt"].endswith("Z")
+            or not isinstance(digest, str) or not HEX.fullmatch(digest)):
         raise ValueError("Invalid Ominity archive manifest")
     try:
         datetime.fromisoformat(payload["createdAt"].replace("Z", "+00:00"))
     except ValueError as error:
         raise ValueError("Invalid archive creation time") from error
-    if payload["mode"] != "full" or payload["base"] is not None or payload["removedPaths"] != []:
-        raise ValueError("Only self-contained full Ominity archives are supported")
+    mode = payload["mode"]
+    base = payload["base"]
+    if mode == "full":
+        if base is not None:
+            raise ValueError("Full Ominity archives must not declare a base")
+    elif mode == "incremental":
+        if (not isinstance(base, dict) or set(base) != {"archiveId", "digest"}
+                or not _valid_era_id(base["archiveId"])
+                or not isinstance(base["digest"], str) or not HEX.fullmatch(base["digest"])):
+            raise ValueError("Invalid incremental archive base")
+    else:
+        raise ValueError("Unsupported Ominity archive mode")
     entries = payload["members"]
     if not isinstance(entries, list) or len(entries) > MAX_MEMBERS:
         raise ValueError("Archive member count exceeds limit")
@@ -211,10 +244,11 @@ def _validate_manifest(document: dict) -> tuple[dict, dict[str, dict]]:
             raise ValueError("Invalid archive manifest member")
         path = entry["path"]
         _kind(path)
-        digest = entry["sha256"]
+        member_digest = entry["sha256"]
         size = entry["bytes"]
-        if (entry["mediaType"] != _media_type(path) or not isinstance(digest, str) or not HEX.fullmatch(digest)
-                or type(size) is not int or size < 0 or size > _limit(path)):
+        if (entry["mediaType"] != _media_type(path) or not isinstance(member_digest, str)
+                or not HEX.fullmatch(member_digest) or type(size) is not int or size < 0
+                or size > _limit(path)):
             raise ValueError(f"Invalid archive member metadata: {path}")
         total += size
         if total > MAX_TOTAL_BYTES:
@@ -223,7 +257,14 @@ def _validate_manifest(document: dict) -> tuple[dict, dict[str, dict]]:
         members[path] = entry
     if paths != sorted(set(paths)):
         raise ValueError("Archive member paths must be unique and sorted")
-    return payload, members
+    removed = _validate_removed_paths(payload["removedPaths"], set(paths))
+    if mode == "full" and removed:
+        raise ValueError("Full Ominity archives must not declare removals")
+    if mode == "incremental" and not members and not removed:
+        raise ValueError("Incremental Ominity archive has no changes")
+    payload = dict(payload)
+    payload["removedPaths"] = removed
+    return payload, members, digest
 
 
 def _safe_source(root: Path, path: str) -> Path:
@@ -300,8 +341,37 @@ def _collect_source(state_root: Path) -> tuple[dict[str, dict], dict[str, int]]:
     return members, counts
 
 
-def export_archive(state_root: Path, output_path: Path, *, overwrite: bool = False) -> dict:
-    """Write a complete portable ZIP without replacing an existing backup by default."""
+def _diff_from_parent(current: dict[str, dict], parent: dict[str, dict]) -> tuple[list[dict], list[str]]:
+    """Compute the incremental members and removals from a verified parent map."""
+    members = []
+    for path in sorted(current):
+        entry = current[path]
+        prior = parent.get(path)
+        if prior is not None and prior["sha256"] == entry["sha256"] and prior["bytes"] == entry["bytes"]:
+            continue
+        if prior is not None and not _mutable_path(path):
+            raise ValueError(f"Local immutable record diverges from base archive: {path}")
+        members.append(entry)
+    removed = []
+    for path in sorted(parent):
+        if path in current:
+            continue
+        if not _mutable_path(path):
+            raise ValueError(f"Local state is missing immutable path from base: {path}")
+        removed.append(path)
+    if not members and not removed:
+        raise ValueError("No changes since the base archive")
+    return members, removed
+
+
+def export_archive(state_root: Path, output_path: Path, *, overwrite: bool = False,
+                   base_chain: list[Path] | None = None) -> dict:
+    """Write a portable ZIP without replacing an existing backup by default.
+
+    ``base_chain`` is ordered from a full archive through any intermediate
+    incrementals to the immediate parent. Omit it for a self-contained full
+    export.
+    """
     root = Path(state_root)
     output = Path(output_path)
     if output.is_symlink() or (output.exists() and not overwrite):
@@ -309,8 +379,21 @@ def export_archive(state_root: Path, output_path: Path, *, overwrite: bool = Fal
     source_members, counts = _collect_source(root)
     if not counts["days"]:
         raise ValueError("No Daily Oms are available to export")
-    members = [source_members[path] for path in sorted(source_members)]
-    document = _manifest(members)
+    chain = [Path(path) for path in (base_chain or [])]
+    if chain:
+        parent_payload, parent_members, parent_digest, _records = _resolve_chain(chain)
+        members, removed = _diff_from_parent(source_members, parent_members)
+        document = _manifest(
+            members,
+            mode="incremental",
+            base={"archiveId": parent_payload["archiveId"], "digest": parent_digest},
+            removed_paths=removed,
+        )
+        mode = "incremental"
+    else:
+        members = [source_members[path] for path in sorted(source_members)]
+        document = _manifest(members)
+        mode = "full"
     _validate_manifest(document)
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".ominity-archive-", suffix=".zip", dir=output.parent)
@@ -348,10 +431,11 @@ def export_archive(state_root: Path, output_path: Path, *, overwrite: bool = Fal
         if os.path.exists(temporary):
             os.unlink(temporary)
     return {"archiveId": document["record"]["payload"]["archiveId"], "path": str(output),
-            "members": len(members), **counts}
+            "mode": mode, "members": len(members),
+            "removedPaths": len(document["record"]["payload"]["removedPaths"]), **counts}
 
 
-def _zip_members(archive: zipfile.ZipFile) -> tuple[dict, dict[str, dict]]:
+def _zip_members(archive: zipfile.ZipFile) -> tuple[dict, dict[str, dict], str]:
     infos = archive.infolist()
     if len(infos) > MAX_MEMBERS + 1 or len({info.filename for info in infos}) != len(infos):
         raise ValueError("Archive has too many or duplicate ZIP entries")
@@ -366,41 +450,199 @@ def _zip_members(archive: zipfile.ZipFile) -> tuple[dict, dict[str, dict]]:
     if manifest_info.file_size > MAX_MANIFEST_BYTES:
         raise ValueError("Archive manifest exceeds size limit")
     document = _read_json(archive.read(manifest_info))
-    payload, members = _validate_manifest(document)
+    payload, members, digest = _validate_manifest(document)
     if set(info.filename for info in infos) != set(members) | {"manifest.json"}:
         raise ValueError("ZIP entries differ from the verified manifest")
     for info in infos:
         if info.filename in members and info.file_size != members[info.filename]["bytes"]:
             raise ValueError(f"ZIP size differs from manifest: {info.filename}")
-    return payload, members
+    return payload, members, digest
 
 
-def _extract_verified(archive_path: Path, staged: Path) -> tuple[dict, dict[str, dict], dict[str, int]]:
+def _extract_archive_members(archive_path: Path, staged: Path,
+                             expanded_total: int = 0) -> tuple[dict, dict[str, dict], str, int]:
+    """Extract and digest-check one archive's declared members into ``staged``."""
     with zipfile.ZipFile(archive_path, "r") as archive:
-        payload, members = _zip_members(archive)
-        records = {}
-        png_sizes = {}
-        expanded_total = 0
+        payload, members, digest = _zip_members(archive)
         for path, entry in members.items():
             target = staged / path
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.exists():
+                os.unlink(target)
             with archive.open(path) as source, target.open("xb") as output:
                 os.chmod(target, 0o600)
-                count, digest, expanded_total = _copy_verified_member(
+                count, member_digest, expanded_total = _copy_verified_member(
                     source, output, path, entry, expanded_total)
                 output.flush()
                 os.fsync(output.fileno())
-            if count != entry["bytes"] or digest != entry["sha256"]:
+            if count != entry["bytes"] or member_digest != entry["sha256"]:
                 raise ValueError(f"Archive member digest or size mismatch: {path}")
-            if _kind(path)[0].startswith("artifact-"):
-                contents = target.read_bytes()
-                _validate_record(path, contents)
-                if _kind(path)[0] == "artifact-png":
-                    png_sizes[path] = png_dimensions(contents)
+            _validate_record(path, target.read_bytes())
+        return payload, members, digest, expanded_total
+
+
+def _load_effective_records(members: dict[str, dict], files: dict[str, Path]) -> tuple[dict[str, dict], dict[str, tuple[int, int]]]:
+    records = {}
+    png_sizes = {}
+    for path, entry in members.items():
+        target = files[path]
+        contents = target.read_bytes()
+        if len(contents) != entry["bytes"] or hashlib.sha256(contents).hexdigest() != entry["sha256"]:
+            raise ValueError(f"Effective archive member digest or size mismatch: {path}")
+        payload = _validate_record(path, contents)
+        if payload is not None:
+            records[path] = payload
+        elif _kind(path)[0] == "artifact-png":
+            png_sizes[path] = png_dimensions(contents)
+    return records, png_sizes
+
+
+def _apply_incremental(effective: dict[str, dict], files: dict[str, Path],
+                       payload: dict, delta_members: dict[str, dict],
+                       staged: Path) -> None:
+    """Apply one verified incremental delta onto the effective member map."""
+    for path in payload["removedPaths"]:
+        if path not in effective:
+            raise ValueError(f"Removal names missing path: {path}")
+        if path in delta_members:
+            raise ValueError(f"Archive path cannot be both removed and added: {path}")
+        if not _mutable_path(path):
+            raise ValueError(f"Cannot remove immutable archive path: {path}")
+        del effective[path]
+        files.pop(path, None)
+    for path, entry in delta_members.items():
+        prior = effective.get(path)
+        if prior is not None:
+            if prior["sha256"] == entry["sha256"] and prior["bytes"] == entry["bytes"]:
+                effective[path] = entry
+                files[path] = staged / path
+                continue
+            if not _mutable_path(path):
+                raise ValueError(f"Incremental archive conflicts with immutable path: {path}")
+        effective[path] = entry
+        files[path] = staged / path
+
+
+def _resolve_chain(paths: list[Path]) -> tuple[dict, dict[str, dict], str, dict[str, dict]]:
+    """Verify a full→…→tip chain and return the tip payload plus effective map."""
+    if not paths:
+        raise ValueError("Archive chain is empty")
+    with tempfile.TemporaryDirectory(prefix="ominity-chain-") as directory:
+        root = Path(directory)
+        effective: dict[str, dict] = {}
+        files: dict[str, Path] = {}
+        expanded_total = 0
+        tip_payload = None
+        tip_digest = None
+        for index, archive_path in enumerate(paths):
+            staged = root / f"step-{index}"
+            staged.mkdir(mode=0o700)
+            payload, members, digest, expanded_total = _extract_archive_members(
+                Path(archive_path), staged, expanded_total)
+            if index == 0:
+                if payload["mode"] != "full":
+                    raise ValueError("Archive chain must begin with a full archive")
+                effective = dict(members)
+                files = {path: staged / path for path in members}
             else:
-                records[path] = _validate_record(path, target.read_bytes())
+                if payload["mode"] != "incremental":
+                    raise ValueError("Archive chain continuation must be incremental")
+                if (payload["base"]["archiveId"] != tip_payload["archiveId"]
+                        or payload["base"]["digest"] != tip_digest):
+                    raise ValueError("Incremental archive base does not match the supplied parent")
+                _apply_incremental(effective, files, payload, members, staged)
+            tip_payload = payload
+            tip_digest = digest
+            if sum(entry["bytes"] for entry in effective.values()) > MAX_TOTAL_BYTES:
+                raise ValueError("Resolved archive total exceeds limit")
+            if len(effective) > MAX_MEMBERS:
+                raise ValueError("Resolved archive member count exceeds limit")
+        records, png_sizes = _load_effective_records(effective, files)
+        counts = _reference_map(records, effective, png_sizes)
+        # Return copies that outlive the temporary staging directory metadata;
+        # callers that need bytes must re-extract through verify/import helpers.
+        return tip_payload, dict(effective), tip_digest, counts
+
+
+def _extract_verified(archive_path: Path, staged: Path,
+                      base_chain: list[Path] | None = None) -> tuple[dict, dict[str, dict], dict[str, int], dict[str, Path]]:
+    """Resolve ``base_chain + [archive_path]`` into an effective verified member set."""
+    chain = [Path(path) for path in (base_chain or [])] + [Path(archive_path)]
+    if len(chain) == 1:
+        payload, members, _digest, _total = _extract_archive_members(chain[0], staged)
+        if payload["mode"] != "full":
+            raise ValueError("Incremental Ominity archives require their verified parent chain")
+        files = {path: staged / path for path in members}
+        records, png_sizes = _load_effective_records(members, files)
         counts = _reference_map(records, members, png_sizes)
-        return payload, members, counts
+        return payload, members, counts, files
+
+    with tempfile.TemporaryDirectory(prefix="ominity-chain-", dir=staged) as directory:
+        # Materialize the resolved chain into ``staged`` so import can publish it.
+        root = Path(directory)
+        effective: dict[str, dict] = {}
+        files: dict[str, Path] = {}
+        expanded_total = 0
+        tip_payload = None
+        tip_digest = None
+        for index, item in enumerate(chain):
+            step = root / f"step-{index}"
+            step.mkdir(mode=0o700)
+            payload, members, digest, expanded_total = _extract_archive_members(
+                item, step, expanded_total)
+            if index == 0:
+                if payload["mode"] != "full":
+                    raise ValueError("Archive chain must begin with a full archive")
+                effective = dict(members)
+                for path in members:
+                    target = staged / path
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if target.exists():
+                        os.unlink(target)
+                    os.link(step / path, target)
+                    files[path] = target
+            else:
+                if payload["mode"] != "incremental":
+                    raise ValueError("Archive chain continuation must be incremental")
+                if (payload["base"]["archiveId"] != tip_payload["archiveId"]
+                        or payload["base"]["digest"] != tip_digest):
+                    raise ValueError("Incremental archive base does not match the supplied parent")
+                for path in payload["removedPaths"]:
+                    if path not in effective:
+                        raise ValueError(f"Removal names missing path: {path}")
+                    if path in members:
+                        raise ValueError(f"Archive path cannot be both removed and added: {path}")
+                    if not _mutable_path(path):
+                        raise ValueError(f"Cannot remove immutable archive path: {path}")
+                    del effective[path]
+                    previous = files.pop(path, None)
+                    if previous is not None and previous.exists() and previous.parent == staged / Path(path).parent:
+                        # Keep staged publish set aligned with the effective map.
+                        try:
+                            os.unlink(previous)
+                        except FileNotFoundError:
+                            pass
+                for path, entry in members.items():
+                    prior = effective.get(path)
+                    if (prior is not None and not _mutable_path(path)
+                            and (prior["sha256"] != entry["sha256"] or prior["bytes"] != entry["bytes"])):
+                        raise ValueError(f"Incremental archive conflicts with immutable path: {path}")
+                    effective[path] = entry
+                    target = staged / path
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if target.exists():
+                        os.unlink(target)
+                    os.link(step / path, target)
+                    files[path] = target
+            tip_payload = payload
+            tip_digest = digest
+        if sum(entry["bytes"] for entry in effective.values()) > MAX_TOTAL_BYTES:
+            raise ValueError("Resolved archive total exceeds limit")
+        if len(effective) > MAX_MEMBERS:
+            raise ValueError("Resolved archive member count exceeds limit")
+        records, png_sizes = _load_effective_records(effective, files)
+        counts = _reference_map(records, effective, png_sizes)
+        return tip_payload, effective, counts, files
 
 
 def _copy_verified_member(source, output, path: str, entry: dict,
@@ -425,11 +667,18 @@ def _copy_verified_member(source, output, path: str, entry: dict,
     return count, digest.hexdigest(), expanded_total
 
 
-def verify_archive(archive_path: Path) -> dict:
-    """Verify every member and all historical references without importing."""
+def verify_archive(archive_path: Path, *, base_chain: list[Path] | None = None) -> dict:
+    """Verify every member and all historical references without importing.
+
+    For an incremental tip, pass ``base_chain`` ordered from the full root
+    through each intermediate parent.
+    """
     with tempfile.TemporaryDirectory(prefix="ominity-verify-") as directory:
-        payload, members, counts = _extract_verified(Path(archive_path), Path(directory))
-    return {"archiveId": payload["archiveId"], "members": len(members), **counts}
+        payload, members, counts, _files = _extract_verified(
+            Path(archive_path), Path(directory), base_chain=base_chain)
+    return {"archiveId": payload["archiveId"], "mode": payload["mode"],
+            "members": len(members), "removedPaths": len(payload.get("removedPaths") or []),
+            **counts}
 
 
 @contextmanager
@@ -482,11 +731,13 @@ def _publish_new(source: Path, target: Path) -> bool:
     return True
 
 
-def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str = "keep") -> dict:
+def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str = "keep",
+                   base_chain: list[Path] | None = None) -> dict:
     """Verify all bytes first, then publish without replacing immutable history.
 
     ``journal_policy='keep'`` preserves edited local reflections. ``'replace'``
-    first backs them up under archive-conflicts/<archiveId>/local/.
+    first backs them up under archive-conflicts/<archiveId>/local/. Incremental
+    tips require ``base_chain`` ordered from the full root through each parent.
     """
     if journal_policy not in {"keep", "replace"}:
         raise ValueError("journal_policy must be 'keep' or 'replace'")
@@ -502,7 +753,8 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
     os.chmod(staging_root, 0o700)
     with tempfile.TemporaryDirectory(prefix="archive-", dir=staging_root) as directory:
         staged = Path(directory)
-        payload, members, counts = _extract_verified(Path(archive_path), staged)
+        payload, members, counts, files = _extract_verified(
+            Path(archive_path), staged, base_chain=base_chain)
         conflicts = []
         journal_conflicts = []
         with _import_lock(root):
@@ -522,7 +774,7 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
             for path in sorted(members, key=lambda item: (order[_kind(item)[0]], item)):
                 kind, _ = _kind(path)
                 target = _safe_source(root, path)
-                source = staged / path
+                source = files[path]
                 if kind == "journal":
                     with _journal_lock(root, _kind(path)[1]):
                         local_digest = _digest_file(target, _limit(path)) if target.exists() else None
@@ -549,5 +801,5 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
                     imported += 1
                 elif _digest_file(target, _limit(path)) != members[path]["sha256"]:
                     raise ArchiveConflict([path])
-        return {"archiveId": payload["archiveId"], "imported": imported,
+        return {"archiveId": payload["archiveId"], "mode": payload["mode"], "imported": imported,
                 "journalConflicts": journal_conflicts if journal_policy == "keep" else [], **counts}

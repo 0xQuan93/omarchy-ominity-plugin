@@ -42,6 +42,7 @@ class CliWorkflowTest(unittest.TestCase):
 
             exported = call(source, "archive-export", "--path", str(archive))
             self.assertEqual(exported["days"], 1)
+            self.assertEqual(exported["mode"], "full")
             self.assertEqual(call(source, "archive-verify", "--path", str(archive))["archiveId"],
                              exported["archiveId"])
             imported = call(destination, "archive-import", "--path", str(archive))
@@ -51,6 +52,24 @@ class CliWorkflowTest(unittest.TestCase):
             self.assertEqual(restored["reading"]["id"], today["reading"]["id"])
             self.assertEqual(restored["reading"]["archiveStatus"], "verified-original")
             self.assertEqual(restored["journal"]["firstImpression"], journal["firstImpression"])
+
+            updated = {"firstImpression": "A quieter return.", "eveningReflection": "Kept the thread."}
+            call(source, "journal-save", "--day", day, body=json.dumps(updated) + "\n")
+            incremental = Path(directory) / "incremental.zip"
+            delta = call(source, "archive-export", "--path", str(incremental), "--base", str(archive))
+            self.assertEqual(delta["mode"], "incremental")
+            self.assertEqual(delta["members"], 1)
+            verified = call(source, "archive-verify", "--path", str(incremental), "--base", str(archive))
+            self.assertEqual(verified["archiveId"], delta["archiveId"])
+            chained = Path(directory) / "chained"
+            follow = call(chained, "archive-import", "--path", str(incremental),
+                          "--base", str(archive))
+            self.assertEqual(follow["mode"], "incremental")
+            self.assertEqual(follow["importedDays"], 1)
+            self.assertEqual(call(chained, "day", "--day", day)["journal"]["firstImpression"],
+                             updated["firstImpression"])
+            self.assertEqual(call(destination, "day", "--day", day)["journal"]["firstImpression"],
+                             journal["firstImpression"])
 
 
 if __name__ == "__main__":
