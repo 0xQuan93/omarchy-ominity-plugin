@@ -381,6 +381,10 @@ def export_archive(state_root: Path, output_path: Path, *, overwrite: bool = Fal
         raise ValueError("No Daily Oms are available to export")
     chain = [Path(path) for path in (base_chain or [])]
     if chain:
+        output_key = output.resolve()
+        for parent in chain:
+            if parent.resolve() == output_key:
+                raise ValueError("Incremental archive output must not overwrite a parent archive")
         parent_payload, parent_members, parent_digest, _records = _resolve_chain(chain)
         members, removed = _diff_from_parent(source_members, parent_members)
         document = _manifest(
@@ -755,6 +759,10 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
         staged = Path(directory)
         payload, members, counts, files = _extract_verified(
             Path(archive_path), staged, base_chain=base_chain)
+        parent_members = None
+        if base_chain:
+            _parent_payload, parent_members, _parent_digest, _parent_counts = _resolve_chain(
+                [Path(path) for path in base_chain])
         conflicts = []
         journal_conflicts = []
         with _import_lock(root):
@@ -762,9 +770,31 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
                 target = _safe_source(root, path)
                 if not target.exists():
                     continue
-                if _kind(path)[0] != "journal" and (
-                        not target.is_file() or _digest_file(target, _limit(path)) != members[path]["sha256"]):
+                kind = _kind(path)[0]
+                if kind == "journal":
+                    continue
+                if not target.is_file():
                     conflicts.append(path)
+                    continue
+                local_digest = _digest_file(target, _limit(path))
+                if local_digest == members[path]["sha256"]:
+                    continue
+                if (kind == "machine-era" and parent_members is not None
+                        and path in parent_members
+                        and local_digest == parent_members[path]["sha256"]):
+                    continue
+                conflicts.append(path)
+            if parent_members is not None:
+                for path, prior in parent_members.items():
+                    if path in members or not _mutable_path(path):
+                        continue
+                    target = _safe_source(root, path)
+                    if not target.exists():
+                        continue
+                    if (not target.is_file()
+                            or _digest_file(target, _limit(path)) != prior["sha256"]):
+                        if _kind(path)[0] != "journal":
+                            conflicts.append(path)
             if conflicts:
                 raise ArchiveConflict(conflicts)
             imported = 0
@@ -797,9 +827,24 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
                             imported += 1
                         elif _publish_new(source, target):
                             imported += 1
+                elif (kind == "machine-era" and target.exists()
+                      and _digest_file(target, _limit(path)) != members[path]["sha256"]):
+                    os.replace(source, target)
+                    os.chmod(target, 0o600)
+                    _fsync_dir(target.parent)
+                    imported += 1
                 elif _publish_new(source, target):
                     imported += 1
                 elif _digest_file(target, _limit(path)) != members[path]["sha256"]:
                     raise ArchiveConflict([path])
+            if parent_members is not None:
+                for path, prior in parent_members.items():
+                    if path in members or not _mutable_path(path):
+                        continue
+                    target = _safe_source(root, path)
+                    if (target.is_file()
+                            and _digest_file(target, _limit(path)) == prior["sha256"]):
+                        os.unlink(target)
+                        _fsync_dir(target.parent)
         return {"archiveId": payload["archiveId"], "mode": payload["mode"], "imported": imported,
                 "journalConflicts": journal_conflicts if journal_policy == "keep" else [], **counts}

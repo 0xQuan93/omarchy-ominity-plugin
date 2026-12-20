@@ -314,6 +314,28 @@ class ArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "immutable"):
             archive.verify_archive(later, base_chain=[self.zip])
 
+    def test_incremental_import_updates_closed_machine_era(self):
+        archive.export_archive(self.root, self.zip)
+        archive.import_archive(self.zip, self.dest)
+        era_path = self.root / f"machine-eras/{self.ERA}.json"
+        era = json.loads(era_path.read_text())["record"]["payload"]
+        era["ended"] = "2026-09-21"
+        era_path.write_bytes(canonical_json(envelope("machine-era", era)) + b"\n")
+        later = self.base / "era-close.zip"
+        delta = archive.export_archive(self.root, later, base_chain=[self.zip])
+        self.assertEqual(delta["mode"], "incremental")
+        imported = archive.import_archive(later, self.dest, base_chain=[self.zip])
+        self.assertGreaterEqual(imported["imported"], 1)
+        restored = json.loads((self.dest / f"machine-eras/{self.ERA}.json").read_text())
+        self.assertEqual(restored["record"]["payload"]["ended"], "2026-09-21")
+
+    def test_incremental_export_refuses_to_overwrite_parent(self):
+        archive.export_archive(self.root, self.zip)
+        journal.save_journal(self.root, self.DAY, "later note", "")
+        with self.assertRaisesRegex(ValueError, "must not overwrite a parent"):
+            archive.export_archive(self.root, self.zip, overwrite=True, base_chain=[self.zip])
+        self.assertEqual(archive.verify_archive(self.zip)["mode"], "full")
+
     def test_incremental_can_replace_journal_and_omit_unchanged_art(self):
         archive.export_archive(self.root, self.zip)
         journal.save_journal(self.root, self.DAY, "", "")
