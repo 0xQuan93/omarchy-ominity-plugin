@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.3 — 2026-12-20
+
+- Add cryptographically bound incremental archive export, verification, and import chains (`--base` from full root to immediate parent).
+- Keep full archives as the default self-contained checkpoint; reject incomplete, reordered, or conflicting incremental parents before publishing.
+
 ## 2.0.2 — 2026-09-22
 
 - Bound portable archive imports to practical Ominity-sized member, manifest, per-file, and cumulative expanded-byte limits.
