@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.4 — 2026-12-25
+
+- Enrich The Thread with factual suit and Major Arcana window observations alongside card returns.
+- Persist the exact Thread text and evidence selected for the day; use the card title and correct singular/plural day wording.
+
 ## 2.0.3 — 2026-12-20
 
 - Add cryptographically bound incremental archive export, verification, and import chains (`--base` from full root to immediate parent).
