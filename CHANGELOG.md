@@ -4,6 +4,7 @@
 
 - Enrich The Thread with factual suit and Major Arcana window observations alongside card returns.
 - Persist the exact Thread text and evidence selected for the day; use the card title and correct singular/plural day wording.
+- Keep window Threads bound to canonical Daily Oms; redraws may still note a returning card without restating daily counts.
 
 ## 2.0.3 — 2026-12-20
 

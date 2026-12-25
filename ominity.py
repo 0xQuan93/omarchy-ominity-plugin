@@ -231,13 +231,17 @@ def _entry_suit(entry: dict) -> str | None:
 
 
 def _thread(records: list[dict], card_id: str, day: str,
-            card: dict | None = None, choice: int = 0) -> dict | None:
+            card: dict | None = None, choice: int = 0,
+            *, windowed: bool = True) -> dict | None:
     """Build one factual Thread observation from prior canonical history.
 
     Candidates follow the Living Deck RFC: a card return, a suit count in the
-    last seven ritual days, or a Major Arcana count in the last five. When more
-    than one applies, ``choice`` selects deterministically. The exact text and
-    evidence are persisted with the Daily Om and never recomputed later.
+    last seven ritual days, or a Major Arcana count in the last five. Window
+    counts use canonical Daily Oms only. ``windowed=False`` limits redraws to
+    return observations so a noncanonical encounter cannot restat daily counts.
+    When more than one candidate applies, ``choice`` selects deterministically.
+    The exact text and evidence are persisted with the encounter and never
+    recomputed later.
     """
     prior = [item for item in records if item.get("day") and item["day"] < day]
     candidates: list[dict] = []
@@ -257,43 +261,44 @@ def _thread(records: list[dict], card_id: str, day: str,
             },
         })
 
-    suit = (card or {}).get("suit") if card else None
-    if suit in _SUIT_SINGULAR:
-        window = sorted(prior, key=lambda item: item["day"])[-6:]
-        if len(window) == 6:
-            count = sum(1 for item in window if _entry_suit(item) == suit) + 1
-            ordinal = _THREAD_ORDINALS.get(count)
-            if ordinal and count >= 3:
-                days = [item["day"] for item in window] + [day]
-                candidates.append({
-                    "type": "suit-window",
-                    "text": (f"This is the {ordinal} {_SUIT_SINGULAR[suit]} "
-                             "in your last seven daily cards."),
-                    "relationship": None,
-                    "evidence": {
-                        "currentDay": day, "cardId": card_id, "suit": suit,
-                        "count": count, "window": 7, "days": days,
-                    },
-                })
+    if windowed:
+        suit = (card or {}).get("suit") if card else None
+        if suit in _SUIT_SINGULAR:
+            window = sorted(prior, key=lambda item: item["day"])[-6:]
+            if len(window) == 6:
+                count = sum(1 for item in window if _entry_suit(item) == suit) + 1
+                ordinal = _THREAD_ORDINALS.get(count)
+                if ordinal and count >= 3:
+                    days = [item["day"] for item in window] + [day]
+                    candidates.append({
+                        "type": "suit-window",
+                        "text": (f"This is the {ordinal} {_SUIT_SINGULAR[suit]} "
+                                 "in your last seven daily cards."),
+                        "relationship": None,
+                        "evidence": {
+                            "currentDay": day, "cardId": card_id, "suit": suit,
+                            "count": count, "window": 7, "days": days,
+                        },
+                    })
 
-    if (card or {}).get("arcana") in {"major", "minor"}:
-        window = sorted(prior, key=lambda item: item["day"])[-4:]
-        if len(window) == 4:
-            major_count = sum(1 for item in window if _entry_arcana(item) == "major")
-            if (card or {}).get("arcana") == "major":
-                major_count += 1
-            cardinal = _THREAD_CARDINALS.get(major_count)
-            if cardinal and major_count >= 3:
-                days = [item["day"] for item in window] + [day]
-                candidates.append({
-                    "type": "arcana-window",
-                    "text": f"{cardinal} of your last five cards have been Major Arcana.",
-                    "relationship": None,
-                    "evidence": {
-                        "currentDay": day, "cardId": card_id, "arcana": "major",
-                        "count": major_count, "window": 5, "days": days,
-                    },
-                })
+        if (card or {}).get("arcana") in {"major", "minor"}:
+            window = sorted(prior, key=lambda item: item["day"])[-4:]
+            if len(window) == 4:
+                major_count = sum(1 for item in window if _entry_arcana(item) == "major")
+                if (card or {}).get("arcana") == "major":
+                    major_count += 1
+                cardinal = _THREAD_CARDINALS.get(major_count)
+                if cardinal and major_count >= 3:
+                    days = [item["day"] for item in window] + [day]
+                    candidates.append({
+                        "type": "arcana-window",
+                        "text": f"{cardinal} of your last five cards have been Major Arcana.",
+                        "relationship": None,
+                        "evidence": {
+                            "currentDay": day, "cardId": card_id, "arcana": "major",
+                            "count": major_count, "window": 5, "days": days,
+                        },
+                    })
 
     if not candidates:
         return None
@@ -313,7 +318,7 @@ def _palette(colors: dict[str, str] | None):
 
 def _new_reading(cards: dict[str, dict], now: datetime, card_id: str, reversed_card: bool,
                  seed: bytes, signature: dict, weather: dict, era_id: str,
-                 records: list[dict], palette) -> tuple[dict, bytes, bytes]:
+                 records: list[dict], palette, *, redraw: bool = False) -> tuple[dict, bytes, bytes]:
     from deck.experience_content import select_experience
     from deck.living_art import render_daily_art, motion_spec
     day = now.date().isoformat()
@@ -322,7 +327,8 @@ def _new_reading(cards: dict[str, dict], now: datetime, card_id: str, reversed_c
     experience = experience_for(seed, day, card_id, reversed_card, signature, weather)
     experience.update(select_experience(card, derived, _daypart(now)))
     experience["motion"] = motion_spec(card, experience)
-    experience["thread"] = _thread(records, card_id, day, card, derived[4])
+    experience["thread"] = _thread(records, card_id, day, card, derived[4],
+                                   windowed=not redraw)
     svg, png = render_daily_art(card, experience, palette)
     return ({"day": day, "id": card_id, "reversed": reversed_card,
              "drawnAt": now.isoformat(timespec="seconds"), "redraw": False,
@@ -420,7 +426,8 @@ def run(action: str, colors: dict[str, str] | None = None) -> dict:
                 seed = installation_seed(STATE_ROOT)
                 card_id = choose(cards, displayed["id"])
                 reading, svg, png = _new_reading(cards, now, card_id, bool(secrets.randbelow(2)),
-                                                  seed, signature, weather, era_id, records, _palette(colors))
+                                                  seed, signature, weather, era_id, records, _palette(colors),
+                                                  redraw=True)
                 reading["redraw"] = True
                 reading = commit_redraw_art(STATE_ROOT, reading, svg, png)
                 if redraw_era_update is not None:
