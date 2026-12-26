@@ -212,5 +212,173 @@ class DrawTest(unittest.TestCase):
         self.assertEqual(ominity.run("stats")["days"], 95)
 
 
+class ThreadTest(unittest.TestCase):
+    def _entry(self, day: str, card_id: str, *, title: str, arcana: str,
+               suit: str | None = None) -> dict:
+        return {
+            "day": day, "id": card_id, "reversed": False,
+            "canonicalSnapshot": {
+                "title": title, "arcana": arcana, "suit": suit, "id": card_id,
+            },
+        }
+
+    def test_return_uses_card_title_and_singular_day(self):
+        history = [self._entry("2026-12-24", "major-17-the-star",
+                               title="The Star", arcana="major")]
+        card = {"id": "major-17-the-star", "title": "The Star", "arcana": "major",
+                "suit": None}
+        thread = ominity._thread(history, card["id"], "2026-12-25", card, 0)
+        self.assertEqual(thread["type"], "return")
+        self.assertEqual(thread["text"], "The Star returns after 1 day.")
+        self.assertEqual(thread["evidence"]["days"], 1)
+        self.assertEqual(thread["evidence"]["previousDay"], "2026-12-24")
+
+    def test_suit_and_arcana_windows_are_factual_and_choice_stable(self):
+        history = [
+            self._entry("2026-12-19", "minor-wands-02", title="Two of Wands",
+                        arcana="minor", suit="Wands"),
+            self._entry("2026-12-20", "major-01-the-magician", title="The Magician",
+                        arcana="major"),
+            self._entry("2026-12-21", "minor-swords-03", title="Three of Swords",
+                        arcana="minor", suit="Swords"),
+            self._entry("2026-12-22", "major-09-the-hermit", title="The Hermit",
+                        arcana="major"),
+            self._entry("2026-12-23", "minor-swords-07", title="Seven of Swords",
+                        arcana="minor", suit="Swords"),
+            self._entry("2026-12-24", "major-17-the-star", title="The Star",
+                        arcana="major"),
+        ]
+        sword = {"id": "minor-swords-04", "title": "Four of Swords",
+                 "arcana": "minor", "suit": "Swords"}
+        first = ominity._thread(history, sword["id"], "2026-12-25", sword, 0)
+        again = ominity._thread(history, sword["id"], "2026-12-25", sword, 0)
+        self.assertEqual(first, again)
+        self.assertEqual(first["type"], "suit-window")
+        self.assertEqual(first["text"],
+                         "This is the third Sword in your last seven daily cards.")
+        self.assertEqual(first["evidence"]["count"], 3)
+        self.assertEqual(first["evidence"]["window"], 7)
+
+        major = {"id": "major-02-the-high-priestess", "title": "The High Priestess",
+                 "arcana": "major", "suit": None}
+        arcana = ominity._thread(history[-4:], major["id"], "2026-12-25", major, 0)
+        self.assertEqual(arcana["type"], "arcana-window")
+        self.assertEqual(arcana["text"],
+                         "Three of your last five cards have been Major Arcana.")
+        self.assertEqual(arcana["evidence"]["count"], 3)
+        self.assertEqual(arcana["evidence"]["days"][-1], "2026-12-25")
+
+    def test_thread_choice_selects_among_candidates_without_using_today(self):
+        history = [
+            self._entry("2026-12-18", "minor-swords-02", title="Two of Swords",
+                        arcana="minor", suit="Swords"),
+            self._entry("2026-12-19", "major-00-the-fool", title="The Fool",
+                        arcana="major"),
+            self._entry("2026-12-20", "minor-swords-05", title="Five of Swords",
+                        arcana="minor", suit="Swords"),
+            self._entry("2026-12-21", "major-08-strength", title="Strength",
+                        arcana="major"),
+            self._entry("2026-12-22", "minor-cups-01", title="Ace of Cups",
+                        arcana="minor", suit="Cups"),
+            self._entry("2026-12-23", "major-10-wheel-of-fortune", title="Wheel of Fortune",
+                        arcana="major"),
+            self._entry("2026-12-24", "minor-swords-08", title="Eight of Swords",
+                        arcana="minor", suit="Swords"),
+            # Same-day prior must not feed Thread candidates.
+            self._entry("2026-12-25", "minor-swords-08", title="Eight of Swords",
+                        arcana="minor", suit="Swords"),
+        ]
+        card = {"id": "minor-swords-08", "title": "Eight of Swords",
+                "arcana": "minor", "suit": "Swords"}
+        types = {
+            ominity._thread(history, card["id"], "2026-12-25", card, index)["type"]
+            for index in range(3)
+        }
+        self.assertEqual(types, {"return", "suit-window"})
+        returning = ominity._thread(history, card["id"], "2026-12-25", card, 0)
+        self.assertEqual(returning["type"], "return")
+        self.assertEqual(returning["text"], "Eight of Swords returns after 1 day.")
+        self.assertEqual(returning["evidence"]["previousDay"], "2026-12-24")
+        suit = ominity._thread(history, card["id"], "2026-12-25", card, 1)
+        self.assertEqual(suit["type"], "suit-window")
+        self.assertNotIn("2026-12-25", suit["evidence"]["days"][:-1])
+        redraw_only = ominity._thread(history, card["id"], "2026-12-25", card, 1,
+                                      windowed=False)
+        self.assertEqual(redraw_only["type"], "return")
+
+
+class ThreadDrawTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        for item in (patch.object(ominity, "STATE_ROOT", root),
+                     patch.object(ominity, "STATE_FILE", root / "reading.json")):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def test_draw_persists_return_thread_from_prior_history(self):
+        cards = ominity.deck()
+        card = cards["major-17-the-star"]
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        living_store.commit_legacy(
+            ominity.STATE_ROOT,
+            {"day": yesterday, "id": card["id"], "reversed": False},
+            card,
+        )
+        with patch.object(ominity, "choose", return_value=card["id"]), \
+             patch.object(ominity, "capacity_signature",
+                          return_value={"cpu": "C3", "memory": "M4", "storage": "D4"}), \
+             patch.object(ominity, "weather_buckets",
+                          return_value={"cpu": 2, "memory": 1, "disk": 3}):
+            reading = ominity.run("today")["reading"]
+        thread = reading["experience"]["thread"]
+        self.assertEqual(thread["type"], "return")
+        self.assertEqual(thread["text"], "The Star returns after 1 day.")
+        self.assertEqual(thread["evidence"]["previousDay"], yesterday)
+        stored = ominity.load_daily(ominity.STATE_ROOT, reading["day"])
+        self.assertEqual(stored["experience"]["thread"], thread)
+        self.assertEqual(ominity.run("today")["reading"]["experience"]["thread"], thread)
+
+    def test_redraw_does_not_restat_canonical_window_counts(self):
+        cards = ominity.deck()
+        today = date.today()
+        prior = [
+            (cards["major-00-the-fool"], 4),
+            (cards["major-01-the-magician"], 3),
+            (cards["major-09-the-hermit"], 2),
+            (cards["cups-02-two"], 1),
+        ]
+        for card, offset in prior:
+            day = (today - timedelta(days=offset)).isoformat()
+            living_store.commit_legacy(
+                ominity.STATE_ROOT,
+                {"day": day, "id": card["id"], "reversed": False},
+                card,
+            )
+        canonical = cards["swords-03-three"]
+        redraw_card = cards["major-17-the-star"]
+        with patch.object(ominity, "choose", return_value=canonical["id"]), \
+             patch.object(ominity, "capacity_signature",
+                          return_value={"cpu": "C3", "memory": "M4", "storage": "D4"}), \
+             patch.object(ominity, "weather_buckets",
+                          return_value={"cpu": 2, "memory": 1, "disk": 3}):
+            first = ominity.run("today")["reading"]
+        self.assertEqual(first["id"], canonical["id"])
+        self.assertEqual(first["experience"]["thread"]["type"], "arcana-window")
+        self.assertEqual(first["experience"]["thread"]["evidence"]["count"], 3)
+        self.assertEqual(first["experience"]["thread"]["text"],
+                         "Three of your last five cards have been Major Arcana.")
+        with patch.object(ominity, "choose", return_value=redraw_card["id"]):
+            redraw = ominity.run("redraw")["reading"]
+        self.assertEqual(redraw["id"], redraw_card["id"])
+        self.assertTrue(redraw["redraw"])
+        thread = redraw["experience"]["thread"]
+        self.assertTrue(thread is None or thread["type"] == "return")
+        stored = ominity.load_daily(ominity.STATE_ROOT, first["day"])
+        self.assertEqual(stored["experience"]["thread"]["evidence"]["count"], 3)
+        self.assertEqual(ominity.run("stats")["arcana"]["major"], 0.6)
+
+
 if __name__ == "__main__":
     unittest.main()
