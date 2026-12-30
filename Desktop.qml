@@ -313,7 +313,8 @@ Item {
                     root.archiveMessage = root.archiveAction === "archive-export"
                         ? "Verified archive created: " + (result.path || "")
                         : "Archive verified and imported: " + String(result.importedDays || 0) + " new daily records."
-                    if (root.archiveAction === "archive-import") root.openConstellation()
+                    if (root.archiveAction === "archive-export" || root.archiveAction === "archive-import")
+                        root.openConstellation()
                 } catch (e) { root.archiveMessage = String(e) }
             }
         }

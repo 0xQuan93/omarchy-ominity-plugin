@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.5 — 2026-12-30
+
+- Record each verified archive export as a private local checkpoint (mode, date, archive ID, incrementals since last full)—never paths or installation identity, and never inside portable ZIPs.
+- Surface last verified export and a full-checkpoint recommendation in Constellation stats and the Archive panel (after 30 days or 7 incrementals since the last full).
+
 ## 2.0.4 — 2026-12-25
 
 - Enrich The Thread with factual suit and Major Arcana window observations alongside card returns.

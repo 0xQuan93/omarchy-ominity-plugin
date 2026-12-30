@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -384,6 +385,85 @@ class ArchiveTest(unittest.TestCase):
         with zipfile.ZipFile(self.zip, "w", compression=compression) as destination:
             for name, blob in updated.items():
                 destination.writestr(name, blob)
+
+
+class ExportCheckpointTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "ominity"
+        self.root.mkdir(parents=True)
+        self.full_id = "019a4d3e-7c91-7b2a-a901-2b61c67f1102"
+        self.delta_id = "019a4d3e-7c91-7b2a-a901-2b61c67f22aa"
+
+    def test_records_full_then_incrementals_and_recommends_new_full(self):
+        now = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
+        first = archive.record_export_checkpoint(
+            self.root, mode="full", archive_id=self.full_id, days=3, now=now)
+        self.assertEqual(first["incrementalsSinceFull"], 0)
+        self.assertEqual(first["lastFull"]["archiveId"], self.full_id)
+        self.assertEqual((self.root / archive.CHECKPOINT_NAME).stat().st_mode & 0o777, 0o600)
+
+        status = archive.export_checkpoint_status(self.root, "2026-09-20", 3)
+        self.assertFalse(status["recommendFull"])
+        self.assertEqual(status["last"]["mode"], "full")
+
+        for index in range(archive.FULL_CHECKPOINT_INCREMENTALS):
+            delta = archive.record_export_checkpoint(
+                self.root, mode="incremental", archive_id=self.delta_id, days=3 + index,
+                now=now + timedelta(days=index + 1))
+            self.assertEqual(delta["incrementalsSinceFull"], index + 1)
+            self.assertEqual(delta["lastFull"]["archiveId"], self.full_id)
+
+        overdue = archive.export_checkpoint_status(self.root, "2026-09-27", 10)
+        self.assertTrue(overdue["recommendFull"])
+        self.assertIn("incremental", overdue["recommendation"])
+
+        aged = archive.record_export_checkpoint(
+            self.root, mode="full", archive_id=self.full_id, days=40,
+            now=datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(aged["incrementalsSinceFull"], 0)
+        old = archive.export_checkpoint_status(self.root, "2026-11-05", 40)
+        self.assertTrue(old["recommendFull"])
+        self.assertIn("days ago", old["recommendation"])
+
+    def test_status_without_checkpoint_and_rejects_paths_in_payload(self):
+        never = archive.export_checkpoint_status(self.root, "2026-09-20", 2)
+        self.assertTrue(never["recommendFull"])
+        self.assertIsNone(never["last"])
+        empty = archive.export_checkpoint_status(self.root, "2026-09-20", 0)
+        self.assertFalse(empty["recommendFull"])
+
+        archive.record_export_checkpoint(
+            self.root, mode="full", archive_id=self.full_id, days=1,
+            now=datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc))
+        path = self.root / archive.CHECKPOINT_NAME
+        document = json.loads(path.read_text())
+        document["record"]["payload"]["last"]["path"] = "/home/secret/Ominity.zip"
+        path.write_bytes(canonical_json(envelope("last-export", document["record"]["payload"])) + b"\n")
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            archive.load_export_checkpoint(self.root)
+
+    def test_portable_archive_omits_local_checkpoint(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        root = base / "source"
+        output = base / "backup.zip"
+        host = ArchiveTest()
+        host.root = root
+        host.base = base
+        host.zip = output
+        host._fixture()
+        archive.record_export_checkpoint(
+            root, mode="full", archive_id=self.full_id, days=1,
+            now=datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc))
+        self.assertTrue((root / archive.CHECKPOINT_NAME).is_file())
+        archive.export_archive(root, output)
+        with zipfile.ZipFile(output) as handle:
+            names = handle.namelist()
+            self.assertNotIn(archive.CHECKPOINT_NAME, names)
+            self.assertNotIn("identity.json", names)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from archive import export_archive, import_archive, verify_archive
+from archive import (export_archive, export_checkpoint_status, import_archive,
+                     record_export_checkpoint, verify_archive)
 from experience import (canonical_json, capacity_signature, commit_machine_era,
                         envelope, experience_for, experience_seed,
                         installation_seed, load_era_state, prepare_machine_era,
@@ -461,8 +462,10 @@ def run(action: str, colors: dict[str, str] | None = None) -> dict:
                 if era_state:
                     era_map.update({era["id"]: era for era in era_state["eras"]})
                 eras = sorted(era_map.values(), key=lambda era: (era["started"], era["id"]))
-                return statistics(records, redraws["totalCount"], day, _storage_bytes(), cards,
-                                  eras)
+                result = statistics(records, redraws["totalCount"], day, _storage_bytes(), cards,
+                                    eras)
+                result["export"] = export_checkpoint_status(STATE_ROOT, day, len(records))
+                return result
             if action == "history":
                 days = []
                 for item in reversed(records):
@@ -527,7 +530,14 @@ def run_archive_or_journal(action: str, day: str | None, path: str | None,
             verified = verify_archive(archive_path, base_chain=bases or None)
             if verified["archiveId"] != result["archiveId"]:
                 raise ValueError("Exported Ominity archive did not verify")
-            return {"ok": True, **result}
+            checkpoint = record_export_checkpoint(
+                STATE_ROOT, mode=result["mode"], archive_id=result["archiveId"],
+                days=result["days"])
+            return {"ok": True, **result, "export": {
+                "last": checkpoint["last"],
+                "lastFull": checkpoint["lastFull"],
+                "incrementalsSinceFull": checkpoint["incrementalsSinceFull"],
+            }}
         before = len(list_daily(STATE_ROOT))
         result = import_archive(archive_path, STATE_ROOT, base_chain=bases or None)
         return {"ok": True, **result,
