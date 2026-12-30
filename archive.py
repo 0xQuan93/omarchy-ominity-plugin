@@ -907,17 +907,34 @@ def _validate_checkpoint(payload: dict) -> dict:
     return {"last": last, "lastFull": last_full, "incrementalsSinceFull": count}
 
 
+def _checkpoint_path(state_root: Path) -> Path:
+    path = Path(state_root) / CHECKPOINT_NAME
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Invalid Ominity export checkpoint path")
+    return path
+
+
 def load_export_checkpoint(state_root: Path) -> dict | None:
     """Return the local last-verified-export record, or None when absent."""
-    path = Path(state_root) / CHECKPOINT_NAME
-    if not path.exists() and not path.is_symlink():
+    path = _checkpoint_path(state_root)
+    if not path.exists():
         return None
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Invalid Ominity export checkpoint path")
     if path.stat().st_mode & 0o777 != 0o600:
         raise ValueError("Ominity export checkpoint must have mode 0600")
     document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
     return _validate_checkpoint(verify_envelope(document, "last-export"))
+
+
+def _prior_checkpoint_for_record(state_root: Path) -> dict | None:
+    """Load prior hygiene, treating recoverable damage as absent so a full
+    export can reset the local checkpoint after a verified ZIP exists."""
+    path = _checkpoint_path(state_root)
+    if not path.exists():
+        return None
+    try:
+        return load_export_checkpoint(state_root)
+    except (OSError, ValueError):
+        return None
 
 
 def record_export_checkpoint(state_root: Path, *, mode: str, archive_id: str, days: int,
@@ -927,14 +944,15 @@ def record_export_checkpoint(state_root: Path, *, mode: str, archive_id: str, da
         raise ValueError("Export checkpoint mode must be full or incremental")
     if not _valid_era_id(archive_id) or type(days) is not int or days < 1:
         raise ValueError("Invalid export checkpoint arguments")
-    stamp = now or datetime.now(timezone.utc)
+    stamp = now or datetime.now().astimezone()
     if stamp.tzinfo is None:
         raise ValueError("Export checkpoint time must be timezone-aware")
-    stamp = stamp.astimezone(timezone.utc)
-    exported_at = stamp.isoformat(timespec="seconds").replace("+00:00", "Z")
-    local_date = stamp.date().isoformat()
+    # Keep the instant in UTC, but the ritual day follows the machine's local date
+    # — the same clock Daily Oms and stats already use.
+    exported_at = stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    local_date = stamp.astimezone().date().isoformat()
     event = _export_event(exported_at, local_date, mode, archive_id, days)
-    prior = load_export_checkpoint(state_root)
+    prior = _prior_checkpoint_for_record(state_root)
     if mode == "full":
         payload = {"last": event, "lastFull": event, "incrementalsSinceFull": 0}
     else:
@@ -947,9 +965,7 @@ def record_export_checkpoint(state_root: Path, *, mode: str, archive_id: str, da
     if root.is_symlink():
         raise ValueError("Invalid Ominity state directory")
     os.chmod(root, 0o700)
-    path = root / CHECKPOINT_NAME
-    if path.is_symlink():
-        raise ValueError("Invalid Ominity export checkpoint path")
+    path = _checkpoint_path(root)
     contents = canonical_json(envelope("last-export", payload)) + b"\n"
     fd, temporary = tempfile.mkstemp(prefix=".last-export-", dir=root)
     try:

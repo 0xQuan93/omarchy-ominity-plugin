@@ -4,6 +4,7 @@ import json
 import os
 import struct
 import tempfile
+import time
 import unittest
 import zipfile
 import zlib
@@ -464,6 +465,52 @@ class ExportCheckpointTest(unittest.TestCase):
             names = handle.namelist()
             self.assertNotIn(archive.CHECKPOINT_NAME, names)
             self.assertNotIn("identity.json", names)
+
+    def _with_timezone(self, name: str):
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = name
+        time.tzset()
+
+        def restore():
+            if previous is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+        self.addCleanup(restore)
+
+    def test_local_date_follows_machine_timezone(self):
+        self._with_timezone("America/Los_Angeles")
+        now = datetime(2026, 12, 30, 1, 0, tzinfo=timezone.utc)
+        recorded = archive.record_export_checkpoint(
+            self.root, mode="full", archive_id=self.full_id, days=1, now=now)
+        self.assertEqual(recorded["last"]["exportedAt"], "2026-12-30T01:00:00Z")
+        self.assertEqual(recorded["last"]["localDate"], "2026-12-29")
+        status = archive.export_checkpoint_status(self.root, "2026-12-29", 1)
+        self.assertFalse(status["recommendFull"])
+        self.assertEqual(status["last"]["localDate"], "2026-12-29")
+
+    def test_full_export_replaces_corrupt_checkpoint(self):
+        path = self.root / archive.CHECKPOINT_NAME
+        path.write_text("{not-json", encoding="utf-8")
+        os.chmod(path, 0o644)
+        self.assertTrue(archive.export_checkpoint_status(self.root, "2026-09-20", 1)["recommendFull"])
+        recorded = archive.record_export_checkpoint(
+            self.root, mode="full", archive_id=self.full_id, days=1,
+            now=datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(recorded["last"]["mode"], "full")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(archive.load_export_checkpoint(self.root)["last"]["archiveId"], self.full_id)
+
+        path.write_bytes(b"tampered")
+        os.chmod(path, 0o600)
+        incremental = archive.record_export_checkpoint(
+            self.root, mode="incremental", archive_id=self.delta_id, days=2,
+            now=datetime(2026, 9, 21, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(incremental["incrementalsSinceFull"], 1)
+        self.assertIsNone(incremental["lastFull"])
+        self.assertTrue(archive.export_checkpoint_status(self.root, "2026-09-21", 2)["recommendFull"])
 
 
 if __name__ == "__main__":
