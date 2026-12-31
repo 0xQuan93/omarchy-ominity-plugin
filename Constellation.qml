@@ -65,6 +65,16 @@ PanelWindow {
     function percentage(value) {
         return Math.round(1000 * (Number(value) || 0)) / 10 + "%"
     }
+    function exportStatusLine() {
+        var info = root.stats && root.stats.export ? root.stats.export : null
+        if (!info || !info.last) return "No verified export recorded yet"
+        var mode = info.last.mode === "incremental" ? "incremental" : "full"
+        var line = "Last verified " + mode + "  ·  " + info.last.localDate
+        if (info.lastFull && info.last.mode === "incremental")
+            line += "  ·  full " + info.lastFull.localDate
+        if (info.recommendFull) line += "  ·  full checkpoint recommended"
+        return line
+    }
     function cardCount(id) {
         if (eraFilter) return Number(activeStats.perCard[id]) || 0
         if (range === "all") {
@@ -280,6 +290,7 @@ PanelWindow {
                     Rectangle { width: parent.width; height: 1; color: Qt.alpha(Color.accent, 0.48) }
                     Text { text: "MACHINE ERAS  /  " + ((root.stats.eras || []).length ? (root.stats.eras || []).map(function(e) { return e.displayLabel + " · " + e.days + " days" }).join("    •    ") : "Your first era begins with a daily Om."); width: parent.width; color: Color.accent; font.family: root.bodyFont; font.pixelSize: 12; elide: Text.ElideRight }
                     Text { text: "ARCHIVE  /  " + Math.round((Number(root.stats.storageBytes) || 0) / 1048576 * 10) / 10 + " MB  ·  " + root.entries.filter(function(e) { return e.archiveStatus === "verified-original" }).length + " verified daily artworks"; width: parent.width; color: Color.muted; font.family: root.bodyFont; font.pixelSize: 11; elide: Text.ElideRight }
+                    Text { text: "CHECKPOINT  /  " + root.exportStatusLine(); width: parent.width; color: (root.stats.export && root.stats.export.recommendFull) ? Color.accent : Color.muted; font.family: root.bodyFont; font.pixelSize: 11; elide: Text.ElideRight }
                     Text { text: "Card frequencies describe recorded encounters. They are prompts for reflection, never predictions."; width: parent.width; color: Color.muted; font.family: root.bodyFont; font.pixelSize: 11; wrapMode: Text.Wrap }
                 }
             }
@@ -292,7 +303,7 @@ PanelWindow {
                 MouseArea { anchors.fill: parent; onClicked: root.archiveOpen = false }
                 Ui.BorderSurface {
                     width: Math.min(parent.width - 50, 620)
-                    height: 380
+                    height: 430
                     anchors.centerIn: parent
                     radius: Style.cornerRadius
                     color: Color.popups.background
@@ -305,6 +316,15 @@ PanelWindow {
                             Ui.Button { text: "Import"; selected: root.archiveMode === "import"; onClicked: { root.archiveMode = "import"; root.archivePath = "" } }
                         }
                         Text { width: parent.width; text: root.archiveMode === "export" ? "Create a verified, self-contained archive of your Daily Oms, artwork, Machine Eras, and journal." : "Restore a verified Ominity archive. Existing daily records and journal entries are preserved if they differ."; color: Color.foreground; font.family: root.bodyFont; font.pixelSize: 15; wrapMode: Text.Wrap }
+                        Text {
+                            width: parent.width
+                            visible: root.archiveMode === "export"
+                            text: (root.stats.export && root.stats.export.recommendation)
+                                  ? root.stats.export.recommendation
+                                  : ("Checkpoint  /  " + root.exportStatusLine())
+                            color: (root.stats.export && root.stats.export.recommendFull) ? Color.accent : Color.muted
+                            font.family: root.bodyFont; font.pixelSize: 13; wrapMode: Text.Wrap
+                        }
                         Text { text: root.archiveMode === "export" ? "ARCHIVE DESTINATION" : "ARCHIVE FILE TO IMPORT"; color: Color.accent; font.family: root.bodyFont; font.pixelSize: 11; font.letterSpacing: 1 }
                         Rectangle {
                             width: parent.width; height: 43; radius: 4

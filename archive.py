@@ -19,7 +19,7 @@ import tempfile
 import uuid
 import zipfile
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -848,3 +848,180 @@ def import_archive(archive_path: Path, state_root: Path, *, journal_policy: str 
                         _fsync_dir(target.parent)
         return {"archiveId": payload["archiveId"], "mode": payload["mode"], "imported": imported,
                 "journalConflicts": journal_conflicts if journal_policy == "keep" else [], **counts}
+
+
+# Local backup hygiene only — never part of a portable archive. Paths and
+# installation identity stay out so another computer cannot reconstruct them.
+CHECKPOINT_NAME = "last-export.json"
+FULL_CHECKPOINT_AGE_DAYS = 30
+FULL_CHECKPOINT_INCREMENTALS = 7
+_UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+
+
+def _export_event(exported_at: str, local_date: str, mode: str, archive_id: str, days: int) -> dict:
+    return {
+        "exportedAt": exported_at,
+        "localDate": local_date,
+        "mode": mode,
+        "archiveId": archive_id,
+        "days": days,
+    }
+
+
+def _validate_export_event(event: object, *, require_full: bool = False) -> dict:
+    if not isinstance(event, dict) or set(event) != {
+        "exportedAt", "localDate", "mode", "archiveId", "days",
+    }:
+        raise ValueError("Invalid Ominity export checkpoint event")
+    mode = event["mode"]
+    if mode not in {"full", "incremental"} or (require_full and mode != "full"):
+        raise ValueError("Invalid Ominity export checkpoint mode")
+    if (not isinstance(event["exportedAt"], str) or not _UTC_STAMP.fullmatch(event["exportedAt"])
+            or not _valid_date(event["localDate"]) or not _valid_era_id(event["archiveId"])
+            or type(event["days"]) is not int or event["days"] < 1):
+        raise ValueError("Invalid Ominity export checkpoint event")
+    try:
+        datetime.fromisoformat(event["exportedAt"].replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValueError("Invalid Ominity export checkpoint time") from error
+    return event
+
+
+def _validate_checkpoint(payload: dict) -> dict:
+    if set(payload) != {"last", "lastFull", "incrementalsSinceFull"}:
+        raise ValueError("Invalid Ominity export checkpoint")
+    last = _validate_export_event(payload["last"])
+    last_full = payload["lastFull"]
+    if last_full is not None:
+        last_full = _validate_export_event(last_full, require_full=True)
+    count = payload["incrementalsSinceFull"]
+    if type(count) is not int or count < 0:
+        raise ValueError("Invalid Ominity export checkpoint counter")
+    if last["mode"] == "full":
+        if count != 0 or last_full != last:
+            raise ValueError("Full export checkpoint is inconsistent")
+    elif last_full is None and count < 1:
+        raise ValueError("Incremental export checkpoint is inconsistent")
+    elif last_full is not None and count < 1:
+        raise ValueError("Incremental export checkpoint is inconsistent")
+    return {"last": last, "lastFull": last_full, "incrementalsSinceFull": count}
+
+
+def _checkpoint_path(state_root: Path) -> Path:
+    path = Path(state_root) / CHECKPOINT_NAME
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Invalid Ominity export checkpoint path")
+    return path
+
+
+def load_export_checkpoint(state_root: Path) -> dict | None:
+    """Return the local last-verified-export record, or None when absent."""
+    path = _checkpoint_path(state_root)
+    if not path.exists():
+        return None
+    if path.stat().st_mode & 0o777 != 0o600:
+        raise ValueError("Ominity export checkpoint must have mode 0600")
+    document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
+    return _validate_checkpoint(verify_envelope(document, "last-export"))
+
+
+def _prior_checkpoint_for_record(state_root: Path) -> dict | None:
+    """Load prior hygiene, treating recoverable damage as absent so a full
+    export can reset the local checkpoint after a verified ZIP exists."""
+    path = _checkpoint_path(state_root)
+    if not path.exists():
+        return None
+    try:
+        return load_export_checkpoint(state_root)
+    except (OSError, ValueError):
+        return None
+
+
+def record_export_checkpoint(state_root: Path, *, mode: str, archive_id: str, days: int,
+                             now: datetime | None = None) -> dict:
+    """Persist a verified export as local backup hygiene (no paths, no identity)."""
+    if mode not in {"full", "incremental"}:
+        raise ValueError("Export checkpoint mode must be full or incremental")
+    if not _valid_era_id(archive_id) or type(days) is not int or days < 1:
+        raise ValueError("Invalid export checkpoint arguments")
+    stamp = now or datetime.now().astimezone()
+    if stamp.tzinfo is None:
+        raise ValueError("Export checkpoint time must be timezone-aware")
+    # Keep the instant in UTC, but the ritual day follows the machine's local date
+    # — the same clock Daily Oms and stats already use.
+    exported_at = stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    local_date = stamp.astimezone().date().isoformat()
+    event = _export_event(exported_at, local_date, mode, archive_id, days)
+    prior = _prior_checkpoint_for_record(state_root)
+    if mode == "full":
+        payload = {"last": event, "lastFull": event, "incrementalsSinceFull": 0}
+    else:
+        last_full = prior["lastFull"] if prior else None
+        count = (prior["incrementalsSinceFull"] + 1) if prior else 1
+        payload = {"last": event, "lastFull": last_full, "incrementalsSinceFull": count}
+    payload = _validate_checkpoint(payload)
+    root = Path(state_root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError("Invalid Ominity state directory")
+    os.chmod(root, 0o700)
+    path = _checkpoint_path(root)
+    contents = canonical_json(envelope("last-export", payload)) + b"\n"
+    fd, temporary = tempfile.mkstemp(prefix=".last-export-", dir=root)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+        directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return payload
+
+
+def export_checkpoint_status(state_root: Path, today: str, ritual_days: int) -> dict:
+    """Describe the last verified export and whether a new full checkpoint is due."""
+    if not _valid_date(today) or type(ritual_days) is not int or ritual_days < 0:
+        raise ValueError("Invalid export checkpoint status arguments")
+    try:
+        checkpoint = load_export_checkpoint(state_root)
+    except (OSError, ValueError):
+        checkpoint = None
+    last = checkpoint["last"] if checkpoint else None
+    last_full = checkpoint["lastFull"] if checkpoint else None
+    incrementals = checkpoint["incrementalsSinceFull"] if checkpoint else 0
+    recommend = False
+    reason = None
+    if ritual_days > 0:
+        if last is None:
+            recommend = True
+            reason = "No verified export is recorded yet. Create a full archive checkpoint."
+        elif last_full is None:
+            recommend = True
+            reason = "Only incremental exports are recorded. Create a full archive checkpoint."
+        else:
+            age = (date.fromisoformat(today) - date.fromisoformat(last_full["localDate"])).days
+            if age >= FULL_CHECKPOINT_AGE_DAYS:
+                recommend = True
+                reason = (f"Last full archive was {age} days ago. "
+                          "Create a new full checkpoint.")
+            elif incrementals >= FULL_CHECKPOINT_INCREMENTALS:
+                recommend = True
+                reason = (f"{incrementals} incremental archives since the last full export. "
+                          "Create a new full checkpoint.")
+    return {
+        "last": last,
+        "lastFull": last_full,
+        "incrementalsSinceFull": incrementals,
+        "recommendFull": recommend,
+        "recommendation": reason,
+        "fullAgeDays": FULL_CHECKPOINT_AGE_DAYS,
+        "incrementalLimit": FULL_CHECKPOINT_INCREMENTALS,
+    }

@@ -40,14 +40,27 @@ class CliWorkflowTest(unittest.TestCase):
             self.assertEqual(call(source, "day", "--day", day)["journal"]["eveningReflection"],
                              journal["eveningReflection"])
 
+            before = call(source, "stats")["export"]
+            self.assertTrue(before["recommendFull"])
+            self.assertIsNone(before["last"])
+
             exported = call(source, "archive-export", "--path", str(archive))
             self.assertEqual(exported["days"], 1)
             self.assertEqual(exported["mode"], "full")
+            self.assertEqual(exported["export"]["last"]["archiveId"], exported["archiveId"])
+            self.assertEqual(exported["export"]["incrementalsSinceFull"], 0)
             self.assertEqual(call(source, "archive-verify", "--path", str(archive))["archiveId"],
                              exported["archiveId"])
+            after_full = call(source, "stats")["export"]
+            self.assertFalse(after_full["recommendFull"])
+            self.assertEqual(after_full["last"]["mode"], "full")
+            self.assertEqual(after_full["lastFull"]["archiveId"], exported["archiveId"])
+
             imported = call(destination, "archive-import", "--path", str(archive))
             self.assertEqual(imported["importedDays"], 1)
             self.assertEqual(call(destination, "stats")["days"], 1)
+            # Import does not clone the source machine's local checkpoint record.
+            self.assertTrue(call(destination, "stats")["export"]["recommendFull"])
             restored = call(destination, "day", "--day", day)
             self.assertEqual(restored["reading"]["id"], today["reading"]["id"])
             self.assertEqual(restored["reading"]["archiveStatus"], "verified-original")
@@ -59,8 +72,13 @@ class CliWorkflowTest(unittest.TestCase):
             delta = call(source, "archive-export", "--path", str(incremental), "--base", str(archive))
             self.assertEqual(delta["mode"], "incremental")
             self.assertEqual(delta["members"], 1)
+            self.assertEqual(delta["export"]["incrementalsSinceFull"], 1)
+            self.assertEqual(delta["export"]["lastFull"]["archiveId"], exported["archiveId"])
             verified = call(source, "archive-verify", "--path", str(incremental), "--base", str(archive))
             self.assertEqual(verified["archiveId"], delta["archiveId"])
+            after_delta = call(source, "stats")["export"]
+            self.assertEqual(after_delta["last"]["mode"], "incremental")
+            self.assertEqual(after_delta["incrementalsSinceFull"], 1)
             chained = Path(directory) / "chained"
             follow = call(chained, "archive-import", "--path", str(incremental),
                           "--base", str(archive))
